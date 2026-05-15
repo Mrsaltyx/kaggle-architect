@@ -1,16 +1,39 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
 from rich.logging import RichHandler
 
 from kaggle_architect.agents.orchestrator import Orchestrator
-from kaggle_architect.config import get_settings
+from kaggle_architect.config import env_path, get_settings
+from kaggle_architect.config_store import ensure_env_file, read_env_file, write_env_file
+
+
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+    pass
+
+
+_RUN_FLAG_HINTS = {"--dataset", "-d", "--competition", "-c"}
+
+
+def _normalize_argv(argv: list[str]) -> list[str]:
+    if not argv:
+        return argv
+
+    if argv[0] in {"run", "config", "setup", "doctor", "init"}:
+        return argv
+
+    if any(flag in argv for flag in _RUN_FLAG_HINTS):
+        return ["run", *argv]
+
+    return argv
 
 
 def _setup_logging(verbose: bool = False) -> None:
@@ -23,12 +46,7 @@ def _setup_logging(verbose: bool = False) -> None:
     )
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="kaggle-architect",
-        description="Kaggle Architect — Multi-agent LLM system for automated data science",
-    )
-
+def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--dataset",
@@ -40,8 +58,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--competition",
         "-c",
         default=None,
-        help="Kaggle competition slug "
-        "(e.g. 'titanic', 'house-prices-advanced-regression-techniques')",
+        help=(
+            "Kaggle competition slug (e.g. 'titanic', "
+            "'house-prices-advanced-regression-techniques')"
+        ),
     )
 
     parser.add_argument(
@@ -93,27 +113,345 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="GPU/TPU accelerator for remote kernel (e.g. 'NvidiaTeslaP100', 'TpuV5E8')",
     )
+
+
+def _add_config_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--provider",
+        choices=("zai", "ollama"),
+        default=None,
+        help="Provider LLM à utiliser",
+    )
+    parser.add_argument("--api-key", default=None, help="Clé API Z.ai/LLM à enregistrer")
+    parser.add_argument("--base-url", default=None, help="Base URL du provider LLM")
+    parser.add_argument("--model", default=None, help="Nom du modèle LLM")
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=None,
+        help="Nombre de retries self-healing",
+    )
+    parser.add_argument("--max-ram-mb", type=int, default=None, help="RAM maximale pour l'analyse")
+    parser.add_argument(
+        "--sample-rows",
+        type=int,
+        default=None,
+        help="Nombre de lignes d'échantillonnage",
+    )
+    parser.add_argument(
+        "--exec-timeout-seconds",
+        type=int,
+        default=None,
+        help="Timeout d'exécution Python",
+    )
+    parser.add_argument("--temperature", type=float, default=None, help="Température LLM")
+    parser.add_argument("--max-tokens", type=int, default=None, help="Nombre max de tokens")
+    parser.add_argument("--kaggle-username", default=None, help="Nom d'utilisateur Kaggle")
+    parser.add_argument("--kaggle-key", default=None, help="Clé API Kaggle")
+    parser.add_argument(
+        "--kaggle-data-dir",
+        default=None,
+        help="Répertoire local des données Kaggle",
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kaggle-architect",
+        description=(
+            "Kaggle Architect — CLI multi-agent pour analyser des datasets Kaggle, "
+            "générer du code et gérer les compétitions."
+        ),
+        formatter_class=_HelpFormatter,
+        epilog=(
+            "Exemples rapides:\n"
+            "  kaggle-architect setup\n"
+            "  kaggle-architect config wizard\n"
+            "  kaggle-architect config set --api-key ... --model GLM-4.7\n"
+            "  kaggle-architect run --dataset titanic_sample.csv\n"
+            "  kaggle-architect run --competition titanic --submit\n"
+            "  kaggle-architect config show\n"
+        ),
+    )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Analyser un dataset local ou une compétition Kaggle",
+        formatter_class=_HelpFormatter,
+    )
+    _add_run_arguments(run_parser)
+    run_parser.set_defaults(handler=_handle_run)
+
+    setup_parser = subparsers.add_parser(
+        "setup",
+        help="Configurer le modèle et les clés dans le terminal",
+        formatter_class=_HelpFormatter,
+    )
+    setup_parser.set_defaults(handler=_handle_setup)
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Vérifier la configuration et les prérequis",
+        formatter_class=_HelpFormatter,
+    )
+    doctor_parser.set_defaults(handler=_handle_doctor)
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Créer `.env` depuis `.env.example` si nécessaire",
+        formatter_class=_HelpFormatter,
+    )
+    init_parser.set_defaults(handler=_handle_init)
+
+    config_parser = subparsers.add_parser(
+        "config",
+        help="Lire ou modifier la configuration persistée",
+        formatter_class=_HelpFormatter,
+    )
+    config_subparsers = config_parser.add_subparsers(dest="config_command")
+
+    config_show = config_subparsers.add_parser(
+        "show",
+        help="Afficher la configuration courante",
+        formatter_class=_HelpFormatter,
+    )
+    config_show.set_defaults(handler=_handle_config_show)
+
+    config_set = config_subparsers.add_parser(
+        "set",
+        help="Modifier une ou plusieurs valeurs du `.env`",
+        formatter_class=_HelpFormatter,
+    )
+    _add_config_arguments(config_set)
+    config_set.set_defaults(handler=_handle_config_set)
+
+    config_wizard = config_subparsers.add_parser(
+        "wizard",
+        help="Assistant interactif de configuration",
+        formatter_class=_HelpFormatter,
+    )
+    config_wizard.set_defaults(handler=_handle_setup)
+
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+def _coerce_non_empty(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value == "":
+        return None
+    return str(value)
 
-    _setup_logging(verbose=args.verbose)
-    console = Console()
 
-    if args.model or args.max_retries:
-        if args.model:
-            os.environ["ZAI_MODEL"] = args.model
-        if args.max_retries:
-            os.environ["MAX_RETRIES"] = str(args.max_retries)
+def _build_config_updates(args: argparse.Namespace) -> dict[str, str]:
+    field_map = {
+        "LLM_PROVIDER": args.provider,
+        "ZAI_API_KEY": args.api_key,
+        "ZAI_BASE_URL": args.base_url,
+        "ZAI_MODEL": args.model,
+        "MAX_RETRIES": args.max_retries,
+        "MAX_RAM_MB": args.max_ram_mb,
+        "SAMPLE_ROWS": args.sample_rows,
+        "EXEC_TIMEOUT_SECONDS": args.exec_timeout_seconds,
+        "TEMPERATURE": args.temperature,
+        "MAX_TOKENS": args.max_tokens,
+        "KAGGLE_USERNAME": args.kaggle_username,
+        "KAGGLE_KEY": args.kaggle_key,
+        "KAGGLE_DATA_DIR": args.kaggle_data_dir,
+    }
+
+    updates: dict[str, str] = {}
+    for key, value in field_map.items():
+        coerced = _coerce_non_empty(value)
+        if coerced is not None:
+            updates[key] = coerced
+    return updates
+
+
+def _apply_runtime_overrides(args: argparse.Namespace) -> None:
+    overrides: dict[str, str] = {}
+    if args.model is not None:
+        overrides["ZAI_MODEL"] = str(args.model)
+    if args.max_retries is not None:
+        overrides["MAX_RETRIES"] = str(args.max_retries)
+    if overrides:
+        os.environ.update(overrides)
+        get_settings.cache_clear()
+
+
+def _print_quick_start(console: Console) -> None:
+    console.print("\n[bold]Raccourcis utiles:[/bold]")
+    console.print("  [cyan]kaggle-architect run --dataset titanic_sample.csv[/cyan]")
+    console.print("  [cyan]kaggle-architect run --competition titanic --submit[/cyan]")
+    console.print("  [cyan]kaggle-architect config show[/cyan]")
+    console.print("  [cyan]kaggle-architect doctor[/cyan]")
+
+
+def _prompt_text(console: Console, label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    value = console.input(f"{label}{suffix}: ").strip()
+    return value or default
+
+
+def _prompt_secret(label: str, default: str = "") -> str:
+    suffix = " [set]" if default else ""
+    value = getpass.getpass(f"{label}{suffix}: ").strip()
+    return value or default
+
+
+def _handle_setup(args: argparse.Namespace, console: Console) -> int:
+    settings = get_settings()
+    console.print("[bold blue]Configuration interactive de Kaggle Architect[/bold blue]")
+    console.print("Laissez vide pour conserver la valeur actuelle.\n")
+
+    provider = _prompt_text(console, "Provider LLM (zai/ollama)", settings.provider)
+    base_url = _prompt_text(console, "Base URL LLM", settings.zai_base_url)
+    model = _prompt_text(console, "Modèle LLM", settings.zai_model)
+    api_key = _prompt_secret("Clé API LLM/Z.ai", settings.zai_api_key)
+    max_retries = _prompt_text(console, "Max retries self-healing", str(settings.max_retries))
+    max_ram_mb = _prompt_text(console, "Mémoire max (MB)", str(settings.max_ram_mb))
+    sample_rows = _prompt_text(console, "Lignes d'échantillon", str(settings.sample_rows))
+    exec_timeout = _prompt_text(
+        console,
+        "Timeout d'exécution (s)",
+        str(settings.exec_timeout_seconds),
+    )
+    temperature = _prompt_text(console, "Température LLM", str(settings.temperature))
+    max_tokens = _prompt_text(console, "Max tokens", str(settings.max_tokens))
+    kaggle_username = _prompt_text(console, "Kaggle username", settings.kaggle_username)
+    kaggle_key = _prompt_secret("Kaggle API key", settings.kaggle_key)
+    kaggle_data_dir = _prompt_text(console, "Kaggle data dir", settings.kaggle_data_dir)
+
+    updates = {
+        "LLM_PROVIDER": provider,
+        "ZAI_API_KEY": api_key,
+        "ZAI_BASE_URL": base_url,
+        "ZAI_MODEL": model,
+        "MAX_RETRIES": max_retries,
+        "MAX_RAM_MB": max_ram_mb,
+        "SAMPLE_ROWS": sample_rows,
+        "EXEC_TIMEOUT_SECONDS": exec_timeout,
+        "TEMPERATURE": temperature,
+        "MAX_TOKENS": max_tokens,
+        "KAGGLE_USERNAME": kaggle_username,
+        "KAGGLE_KEY": kaggle_key,
+        "KAGGLE_DATA_DIR": kaggle_data_dir,
+    }
+
+    path = write_env_file(updates)
+    os.environ.update(updates)
+    get_settings.cache_clear()
+
+    console.print(f"\n[bold green]Configuration enregistrée dans {path}[/bold green]")
+    _print_quick_start(console)
+    return 0
+
+
+def _handle_config_set(args: argparse.Namespace, console: Console) -> int:
+    updates = _build_config_updates(args)
+    if not updates:
+        console.print("[bold yellow]Aucune valeur à enregistrer.[/bold yellow]")
+        console.print(
+            "Utilisez `kaggle-architect config wizard` "
+            "pour une configuration interactive."
+        )
+        return 0
+
+    path = write_env_file(updates)
+    os.environ.update(updates)
+    get_settings.cache_clear()
+
+    console.print(f"[bold green]Configuration mise à jour dans {path}[/bold green]")
+    return 0
+
+
+def _handle_config_show(args: argparse.Namespace, console: Console) -> int:
+    settings = get_settings()
+    env_file = env_path()
+    file_values = read_env_file(env_file)
+
+    console.print("[bold blue]Configuration courante[/bold blue]")
+    env_status = "(existe)" if env_file.exists() else "(absent)"
+    console.print(f"  [bold]Fichier .env:[/bold] {env_file} {env_status}")
+    console.print(f"  [bold]Provider actif:[/bold] {settings.provider}")
+    console.print(f"  [bold]Provider explicite:[/bold] {settings.llm_provider or 'auto'}")
+    console.print(f"  [bold]Modèle:[/bold] {settings.zai_model}")
+    console.print(f"  [bold]Base URL:[/bold] {settings.zai_base_url}")
+    console.print(f"  [bold]Clé LLM:[/bold] {'set' if settings.zai_api_key else 'missing'}")
+    console.print(f"  [bold]Max retries:[/bold] {settings.max_retries}")
+    console.print(f"  [bold]Max RAM MB:[/bold] {settings.max_ram_mb}")
+    console.print(f"  [bold]Sample rows:[/bold] {settings.sample_rows}")
+    console.print(f"  [bold]Timeout exécution:[/bold] {settings.exec_timeout_seconds}s")
+    console.print(f"  [bold]Température:[/bold] {settings.temperature}")
+    console.print(f"  [bold]Max tokens:[/bold] {settings.max_tokens}")
+    console.print(f"  [bold]Kaggle username:[/bold] {settings.kaggle_username or 'missing'}")
+    console.print(f"  [bold]Kaggle key:[/bold] {'set' if settings.kaggle_key else 'missing'}")
+    console.print(f"  [bold]Kaggle data dir:[/bold] {settings.kaggle_data_dir}")
+
+    if file_values:
+        console.print("\n[bold]Variables présentes dans le fichier:[/bold]")
+        for key in sorted(file_values):
+            display = "set" if "KEY" in key or "API_KEY" in key else file_values[key]
+            console.print(f"  {key} = {display}")
+    return 0
+
+
+def _handle_init(args: argparse.Namespace, console: Console) -> int:
+    path = ensure_env_file()
+    if path.exists():
+        console.print(f"[bold green]Fichier de configuration prêt: {path}[/bold green]")
+    else:
+        console.print(
+            f"[bold yellow]Aucun modèle de configuration trouvé pour créer {path}[/bold yellow]"
+        )
+    console.print("Lancez ensuite `kaggle-architect setup` pour enregistrer vos clés.")
+    return 0
+
+
+def _handle_doctor(args: argparse.Namespace, console: Console) -> int:
+    settings = get_settings()
+    critical_issues: list[str] = []
+    warnings: list[str] = []
+
+    console.print("[bold blue]Diagnostic de l'environnement[/bold blue]")
+    console.print(f"  Python: {sys.version.split()[0]}")
+    env_status = "(existe)" if env_path().exists() else "(absent)"
+    console.print(f"  Fichier .env: {env_path()} {env_status}")
+    console.print(f"  Provider détecté: {settings.provider}")
+    console.print(f"  Modèle: {settings.zai_model}")
+
+    if settings.provider == "zai" and not settings.zai_api_key:
+        critical_issues.append("ZAI_API_KEY est manquante")
+    if not settings.kaggle_username or not settings.kaggle_key:
+        warnings.append("Identifiants Kaggle manquants")
+
+    if warnings:
+        console.print("[bold yellow]Avertissements:[/bold yellow]")
+        for issue in warnings:
+            console.print(f"  - {issue}")
+
+    if critical_issues:
+        console.print("[bold red]Points à corriger:[/bold red]")
+        for issue in critical_issues:
+            console.print(f"  - {issue}")
+        _print_quick_start(console)
+        return 1
+
+    console.print("[bold green]Configuration minimale détectée.[/bold green]")
+    return 0
+
+
+def _handle_run(args: argparse.Namespace, console: Console) -> int:
+    _apply_runtime_overrides(args)
 
     settings = get_settings()
-    if not settings.zai_api_key and settings.provider == "zai":
+    if settings.provider == "zai" and not settings.zai_api_key:
         console.print(
             "[bold red]Error: ZAI_API_KEY is not set. "
-            "Create a .env file or set the environment variable.[/bold red]"
+            "Use `kaggle-architect setup` or `kaggle-architect config set --api-key ...`."
+            "[/bold red]"
         )
         return 1
 
@@ -126,12 +464,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         task = args.task or "Analyze this dataset and build a predictive model"
-        result = orchestrator.run(
-            dataset_path=str(dataset_path.resolve()),
-            task=task,
-        )
-
-    elif args.competition:
+        result = orchestrator.run(dataset_path=str(dataset_path.resolve()), task=task)
+    else:
         task = args.task or f"Build the best ML model for '{args.competition}'"
 
         if args.push_kernel:
@@ -147,9 +481,6 @@ def main(argv: list[str] | None = None) -> int:
                 task=task,
                 submit=args.submit,
             )
-    else:
-        console.print("[bold red]Error: Provide --dataset or --competition[/bold red]")
-        return 1
 
     if args.interactive and result.get("state") == "SUCCESS":
         console.print("\n[bold]Interactive mode — type your questions (or 'quit'):[/bold]")
@@ -168,6 +499,27 @@ def main(argv: list[str] | None = None) -> int:
                 console.print(f"\n{response.content}\n")
 
     return 0 if result.get("state") == "SUCCESS" else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    normalized_argv = _normalize_argv(raw_argv)
+
+    if not normalized_argv:
+        parser.print_help()
+        return 0
+
+    args = parser.parse_args(normalized_argv)
+    _setup_logging(verbose=getattr(args, "verbose", False))
+    console = Console()
+
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        parser.print_help()
+        return 0
+
+    return handler(args, console)
 
 
 if __name__ == "__main__":

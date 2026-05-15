@@ -21,7 +21,7 @@ Assistant IA multi-agent pour analyser des jeux de données et automatiser des w
 - Un compte Kaggle avec des identifiants valides
 - Une clé LLM compatible avec le fournisseur configuré
 
-Le projet utilise par défaut le fournisseur Z.ai. Si `ZAI_BASE_URL` pointe vers `localhost` ou `127.0.0.1`, le client bascule vers Ollama.
+Le projet utilise par défaut le fournisseur Z.ai. Si `ZAI_BASE_URL` pointe vers `localhost` ou `127.0.0.1`, le client bascule vers Ollama. Vous pouvez aussi forcer le fournisseur avec `LLM_PROVIDER=zai` ou `LLM_PROVIDER=ollama`.
 
 ## Installation
 
@@ -39,9 +39,28 @@ uv sync
 
 ## Configuration
 
-Créez un fichier `.env` à la racine du projet avec, par exemple :
+Le plus simple est d’utiliser le terminal :
+
+```bash
+kaggle-architect setup
+```
+
+Vous pouvez aussi enregistrer une configuration précise sans mode interactif :
+
+```bash
+kaggle-architect config set --provider zai --model GLM-4.7 --api-key votre_clé_api
+```
+
+Si besoin, créez d’abord le fichier `.env` depuis le modèle fourni :
+
+```bash
+kaggle-architect init
+```
+
+Exemple de `.env` :
 
 ```env
+LLM_PROVIDER=zai
 ZAI_API_KEY=votre_clé_api
 ZAI_BASE_URL=https://api.z.ai/api/coding/paas/v4
 ZAI_MODEL=GLM-4.7
@@ -59,62 +78,50 @@ KAGGLE_DATA_DIR=./kaggle_data
 
 ## Utilisation
 
-### Lancement rapide
+Le CLI principal expose des sous-commandes :
 
-Si vous voulez un moyen encore plus simple pour démarrer localement sans vous souvenir du module, utilisez le lanceur `run.py` fourni :
-
-```powershell
-# Exemple : démarre l'analyse du dataset d'exemple
-python run.py --start
-
-# avec un dataset précis
-python run.py --start --dataset titanic_sample.csv
-
-# ou pour une compétition (requiert clés Kaggle dans .env)
-python run.py --start --competition titanic
+```bash
+kaggle-architect --help
+kaggle-architect run --help
+kaggle-architect config --help
 ```
-
-Par défaut, si aucun fichier `.env` n'existe, `run.py` copie `.env.example` vers `.env` pour que vous puissiez facilement renseigner vos clés.
 
 ### 1) Analyse d’un dataset local
 
 ```bash
-python -m kaggle_architect --dataset titanic_sample.csv
+kaggle-architect run --dataset titanic_sample.csv
 ```
 
 ### 2) Lancer une tâche personnalisée
 
 ```bash
-python -m kaggle_architect --dataset titanic_sample.csv --task "Prépare un modèle de classification robuste"
+kaggle-architect run --dataset titanic_sample.csv --task "Prépare un modèle de classification robuste"
 ```
 
 ### 3) Travailler sur une compétition Kaggle
 
 ```bash
-python -m kaggle_architect --competition titanic
+kaggle-architect run --competition titanic
 ```
 
 ### 4) Soumettre automatiquement une prédiction
 
 ```bash
-python -m kaggle_architect --competition titanic --submit
+kaggle-architect run --competition titanic --submit
 ```
 
 ### 5) Pousser un kernel distant
 
 ```bash
-python -m kaggle_architect --competition titanic --push-kernel --accelerator NvidiaTeslaP100
+kaggle-architect run --competition titanic --push-kernel --accelerator NvidiaTeslaP100
 ```
 
-### Options utiles
+### 6) Vérifier rapidement la configuration
 
-- `--model` : force le nom du modèle LLM
-- `--max-retries` : ajuste le nombre de tentatives de self-healing
-- `--verbose` : active les logs détaillés
-- `--interactive` : garde une session interactive après exécution
-- `--submit` : soumet automatiquement le fichier de sortie si possible
-- `--push-kernel` : exécute sur Kaggle plutôt qu’en local
-- `--accelerator` : demande un GPU/TPU pour le kernel distant
+```bash
+kaggle-architect config show
+kaggle-architect doctor
+```
 
 ## Structure du projet
 
