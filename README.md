@@ -39,22 +39,34 @@ uv sync
 
 ## Configuration
 
-Le plus simple est d’utiliser le terminal :
+Le plus simple est d’utiliser le terminal. Pour un démarrage complet, utilisez :
+
+```bash
+kaggle-architect bootstrap
+```
+
+Cela enchaîne la préparation du `.env`, la configuration guidée et le contrôle final.
+
+Si vous voulez juste ouvrir l’écran d’accueil avec les commandes rapides :
+
+```bash
+kaggle-architect home
+```
+
+Vous pouvez aussi lancer les étapes séparément :
 
 ```bash
 kaggle-architect setup
-```
-
-Vous pouvez aussi enregistrer une configuration précise sans mode interactif :
-
-```bash
-kaggle-architect config set --provider zai --model GLM-4.7 --api-key votre_clé_api
-```
-
-Si besoin, créez d’abord le fichier `.env` depuis le modèle fourni :
-
-```bash
+kaggle-architect doctor
 kaggle-architect init
+```
+
+Pour gérer les valeurs clés sans argument optionnel, utilisez les sous-commandes dédiées :
+
+```bash
+kaggle-architect model set GLM-4.7
+kaggle-architect model provider zai
+kaggle-architect kaggle set votre_nom_utilisateur votre_api_key_kaggle ./kaggle_data
 ```
 
 Exemple de `.env` :
@@ -82,6 +94,10 @@ Le CLI principal expose des sous-commandes :
 
 ```bash
 kaggle-architect --help
+kaggle-architect home
+kaggle-architect bootstrap
+kaggle-architect model --help
+kaggle-architect kaggle --help
 kaggle-architect run --help
 kaggle-architect config --help
 ```

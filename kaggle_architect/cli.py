@@ -27,7 +27,17 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if not argv:
         return argv
 
-    if argv[0] in {"run", "config", "setup", "doctor", "init"}:
+    if argv[0] in {
+        "home",
+        "bootstrap",
+        "run",
+        "config",
+        "setup",
+        "doctor",
+        "init",
+        "model",
+        "kaggle",
+    }:
         return argv
 
     if any(flag in argv for flag in _RUN_FLAG_HINTS):
@@ -44,6 +54,13 @@ def _setup_logging(verbose: bool = False) -> None:
         datefmt="[%X]",
         handlers=[RichHandler(rich_tracebacks=True, show_path=False)],
     )
+
+
+def _persist_updates(updates: dict[str, Any]) -> Path:
+    path = write_env_file(updates)
+    os.environ.update({key: str(value) for key, value in updates.items() if value is not None})
+    get_settings.cache_clear()
+    return path
 
 
 def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
@@ -165,9 +182,10 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=_HelpFormatter,
         epilog=(
             "Exemples rapides:\n"
-            "  kaggle-architect setup\n"
-            "  kaggle-architect config wizard\n"
-            "  kaggle-architect config set --api-key ... --model GLM-4.7\n"
+            "  kaggle-architect bootstrap\n"
+            "  kaggle-architect home\n"
+            "  kaggle-architect model set GLM-4.7\n"
+            "  kaggle-architect kaggle set mon_user ma_cle ./kaggle_data\n"
             "  kaggle-architect run --dataset titanic_sample.csv\n"
             "  kaggle-architect run --competition titanic --submit\n"
             "  kaggle-architect config show\n"
@@ -175,6 +193,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command")
+
+    home_parser = subparsers.add_parser(
+        "home",
+        help="Afficher l'écran d'accueil avec les commandes rapides",
+        formatter_class=_HelpFormatter,
+    )
+    home_parser.set_defaults(handler=_handle_home)
+
+    bootstrap_parser = subparsers.add_parser(
+        "bootstrap",
+        help="Installer, configurer puis vérifier le projet en une seule fois",
+        formatter_class=_HelpFormatter,
+    )
+    bootstrap_parser.set_defaults(handler=_handle_bootstrap)
 
     run_parser = subparsers.add_parser(
         "run",
@@ -186,7 +218,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     setup_parser = subparsers.add_parser(
         "setup",
-        help="Configurer le modèle et les clés dans le terminal",
+        help="Lancer l'assistant de configuration guidé",
         formatter_class=_HelpFormatter,
     )
     setup_parser.set_defaults(handler=_handle_setup)
@@ -204,6 +236,60 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=_HelpFormatter,
     )
     init_parser.set_defaults(handler=_handle_init)
+
+    model_parser = subparsers.add_parser(
+        "model",
+        help="Gérer le modèle LLM avec des sous-commandes simples",
+        formatter_class=_HelpFormatter,
+    )
+    model_subparsers = model_parser.add_subparsers(dest="model_command")
+
+    model_show = model_subparsers.add_parser(
+        "show",
+        help="Afficher la configuration du modèle",
+        formatter_class=_HelpFormatter,
+    )
+    model_show.set_defaults(handler=_handle_model_show)
+
+    model_set = model_subparsers.add_parser(
+        "set",
+        help="Définir le nom du modèle LLM",
+        formatter_class=_HelpFormatter,
+    )
+    model_set.add_argument("name", help="Nom du modèle LLM à enregistrer")
+    model_set.set_defaults(handler=_handle_model_set)
+
+    model_provider = model_subparsers.add_parser(
+        "provider",
+        help="Forcer le provider LLM",
+        formatter_class=_HelpFormatter,
+    )
+    model_provider.add_argument("name", choices=("zai", "ollama"), help="Provider à utiliser")
+    model_provider.set_defaults(handler=_handle_model_provider)
+
+    kaggle_parser = subparsers.add_parser(
+        "kaggle",
+        help="Gérer les identifiants Kaggle avec des sous-commandes simples",
+        formatter_class=_HelpFormatter,
+    )
+    kaggle_subparsers = kaggle_parser.add_subparsers(dest="kaggle_command")
+
+    kaggle_show = kaggle_subparsers.add_parser(
+        "show",
+        help="Afficher la configuration Kaggle",
+        formatter_class=_HelpFormatter,
+    )
+    kaggle_show.set_defaults(handler=_handle_kaggle_show)
+
+    kaggle_set = kaggle_subparsers.add_parser(
+        "set",
+        help="Définir username, clé et répertoire de données Kaggle",
+        formatter_class=_HelpFormatter,
+    )
+    kaggle_set.add_argument("username", help="Nom d'utilisateur Kaggle")
+    kaggle_set.add_argument("key", help="Clé API Kaggle")
+    kaggle_set.add_argument("data_dir", help="Répertoire local des données Kaggle")
+    kaggle_set.set_defaults(handler=_handle_kaggle_set)
 
     config_parser = subparsers.add_parser(
         "config",
@@ -270,6 +356,23 @@ def _build_config_updates(args: argparse.Namespace) -> dict[str, str]:
     return updates
 
 
+def _build_model_updates(name: str | None = None, provider: str | None = None) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    if name is not None:
+        updates["ZAI_MODEL"] = name
+    if provider is not None:
+        updates["LLM_PROVIDER"] = provider
+    return updates
+
+
+def _build_kaggle_updates(username: str, key: str, data_dir: str) -> dict[str, str]:
+    return {
+        "KAGGLE_USERNAME": username,
+        "KAGGLE_KEY": key,
+        "KAGGLE_DATA_DIR": data_dir,
+    }
+
+
 def _apply_runtime_overrides(args: argparse.Namespace) -> None:
     overrides: dict[str, str] = {}
     if args.model is not None:
@@ -281,12 +384,43 @@ def _apply_runtime_overrides(args: argparse.Namespace) -> None:
         get_settings.cache_clear()
 
 
+def _print_welcome(console: Console) -> None:
+    settings = get_settings()
+    console.rule("[bold blue]Kaggle Architect[/bold blue]")
+    console.print(
+        "[bold]CLI clé en main pour Kaggle[/bold]\n"
+        f"Provider: [cyan]{settings.provider}[/cyan] | "
+        f"Modèle: [cyan]{settings.zai_model}[/cyan]"
+    )
+    console.print("\n[bold]Commandes rapides:[/bold]")
+    for line in [
+        "kaggle-architect bootstrap",
+        "kaggle-architect home",
+        "kaggle-architect model show",
+        "kaggle-architect model set GLM-4.7",
+        "kaggle-architect kaggle show",
+        "kaggle-architect kaggle set user key ./kaggle_data",
+        "kaggle-architect run --dataset titanic_sample.csv",
+        "kaggle-architect doctor",
+    ]:
+        console.print(f"  [cyan]{line}[/cyan]")
+
+
 def _print_quick_start(console: Console) -> None:
     console.print("\n[bold]Raccourcis utiles:[/bold]")
-    console.print("  [cyan]kaggle-architect run --dataset titanic_sample.csv[/cyan]")
-    console.print("  [cyan]kaggle-architect run --competition titanic --submit[/cyan]")
-    console.print("  [cyan]kaggle-architect config show[/cyan]")
-    console.print("  [cyan]kaggle-architect doctor[/cyan]")
+    for line in [
+        "kaggle-architect home",
+        "kaggle-architect bootstrap",
+        "kaggle-architect model set GLM-4.7",
+        "kaggle-architect kaggle set mon_user ma_cle ./kaggle_data",
+        "kaggle-architect run --dataset titanic_sample.csv",
+        "kaggle-architect doctor",
+    ]:
+        console.print(f"  [cyan]{line}[/cyan]")
+
+
+def _print_bootstrap_step(console: Console, label: str) -> None:
+    console.print(f"[bold magenta]{label}[/bold magenta]")
 
 
 def _prompt_text(console: Console, label: str, default: str = "") -> str:
@@ -299,6 +433,28 @@ def _prompt_secret(label: str, default: str = "") -> str:
     suffix = " [set]" if default else ""
     value = getpass.getpass(f"{label}{suffix}: ").strip()
     return value or default
+
+
+def _handle_home(args: argparse.Namespace, console: Console) -> int:
+    _print_welcome(console)
+    return 0
+
+
+def _handle_bootstrap(args: argparse.Namespace, console: Console) -> int:
+    _print_bootstrap_step(console, "[1/3] Préparation de l'environnement")
+    path = ensure_env_file()
+    console.print(f"  .env: {path}")
+
+    _print_bootstrap_step(console, "[2/3] Configuration guidée")
+    rc_setup = _handle_setup(args, console)
+    if rc_setup != 0:
+        return rc_setup
+
+    _print_bootstrap_step(console, "[3/3] Vérification finale")
+    rc_doctor = _handle_doctor(args, console)
+    if rc_doctor == 0:
+        _print_welcome(console)
+    return rc_doctor
 
 
 def _handle_setup(args: argparse.Namespace, console: Console) -> int:
@@ -340,12 +496,47 @@ def _handle_setup(args: argparse.Namespace, console: Console) -> int:
         "KAGGLE_DATA_DIR": kaggle_data_dir,
     }
 
-    path = write_env_file(updates)
-    os.environ.update(updates)
-    get_settings.cache_clear()
+    path = _persist_updates(updates)
 
     console.print(f"\n[bold green]Configuration enregistrée dans {path}[/bold green]")
     _print_quick_start(console)
+    return 0
+
+
+def _handle_model_show(args: argparse.Namespace, console: Console) -> int:
+    settings = get_settings()
+    console.print("[bold blue]Configuration modèle[/bold blue]")
+    console.print(f"  Provider: {settings.provider}")
+    console.print(f"  Provider explicite: {settings.llm_provider or 'auto'}")
+    console.print(f"  Modèle: {settings.zai_model}")
+    console.print(f"  Base URL: {settings.zai_base_url}")
+    return 0
+
+
+def _handle_model_set(args: argparse.Namespace, console: Console) -> int:
+    path = _persist_updates(_build_model_updates(name=args.name))
+    console.print(f"[bold green]Modèle enregistré dans {path}[/bold green]")
+    return 0
+
+
+def _handle_model_provider(args: argparse.Namespace, console: Console) -> int:
+    path = _persist_updates(_build_model_updates(provider=args.name))
+    console.print(f"[bold green]Provider enregistré dans {path}[/bold green]")
+    return 0
+
+
+def _handle_kaggle_show(args: argparse.Namespace, console: Console) -> int:
+    settings = get_settings()
+    console.print("[bold blue]Configuration Kaggle[/bold blue]")
+    console.print(f"  Username: {settings.kaggle_username or 'missing'}")
+    console.print(f"  Key: {'set' if settings.kaggle_key else 'missing'}")
+    console.print(f"  Data dir: {settings.kaggle_data_dir}")
+    return 0
+
+
+def _handle_kaggle_set(args: argparse.Namespace, console: Console) -> int:
+    path = _persist_updates(_build_kaggle_updates(args.username, args.key, args.data_dir))
+    console.print(f"[bold green]Configuration Kaggle enregistrée dans {path}[/bold green]")
     return 0
 
 
@@ -359,9 +550,7 @@ def _handle_config_set(args: argparse.Namespace, console: Console) -> int:
         )
         return 0
 
-    path = write_env_file(updates)
-    os.environ.update(updates)
-    get_settings.cache_clear()
+    path = _persist_updates(updates)
 
     console.print(f"[bold green]Configuration mise à jour dans {path}[/bold green]")
     return 0
@@ -507,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
     normalized_argv = _normalize_argv(raw_argv)
 
     if not normalized_argv:
+        _setup_logging(verbose=False)
+        _print_welcome(Console())
         parser.print_help()
         return 0
 
